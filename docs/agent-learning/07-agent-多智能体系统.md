@@ -54,6 +54,264 @@ OpenClaw Agent 支持创建**多个协作的智能体**,每个智能体可以有
 
 ## 子智能体生成
 
+### 子智能体自动创建机制
+
+在 OpenClaw 中，**子智能体是由主智能体通过工具调用自动创建生成的**。这是一个完全自动化的过程：
+
+#### 1️⃣ 触发方式
+
+主智能体在运行过程中，当 LLM 判断需要将任务委托给专门的子智能体时，会自动调用 `sessions_spawn` 工具：
+
+```typescript
+// 主智能体的 LLM 决定调用工具
+{
+  "type": "tool_use",
+  "name": "sessions_spawn",
+  "input": {
+    "task": "分析这组数据并生成可视化图表",
+    "agentId": "analysis-agent",     // 指定使用哪个子智能体
+    "model": "anthropic/claude-haiku-4-5",  // 可选：覆盖模型
+    "thinking": "low",               // 可选：设置思考级别
+    "cleanup": "keep"                // 可选：完成后是否删除会话
+  }
+}
+```
+
+**关键点**：
+- ✅ **LLM 自主决策**：主智能体的 LLM 根据任务复杂度和性质，自主决定是否需要创建子智能体
+- ✅ **参数灵活**：可以指定子智能体 ID、模型、思考级别等参数
+- ✅ **即时创建**：不需要预先配置，运行时动态创建
+
+#### 2️⃣ 权限验证
+
+在创建子智能体之前，系统会进行严格的权限检查：
+
+```typescript
+// 检查父智能体是否允许创建该子智能体
+const allowAgents = resolveAgentConfig(cfg, requesterAgentId)
+  ?.subagents?.allowAgents ?? [];
+
+if (!allowAgents.includes("*") && !allowAgents.includes(targetAgentId)) {
+  return {
+    status: "forbidden",
+    error: `agentId is not allowed for sessions_spawn (allowed: ${allowedText})`
+  };
+}
+```
+
+**权限规则**：
+- `[]` (空列表) = 不允许任何子智能体
+- `["agent1", "agent2"]` = 只允许列表中的智能体
+- `["*"]` = 允许所有智能体
+
+#### 3️⃣ 子会话创建
+
+权限验证通过后，系统会自动执行以下步骤：
+
+```typescript
+// 步骤 1: 生成唯一的子会话键
+const childSessionKey = `agent:${targetAgentId}:subagent:${crypto.randomUUID()}`;
+
+// 步骤 2: 构建子智能体的专用系统提示
+const childSystemPrompt = buildSubagentSystemPrompt({
+  requesterSessionKey,    // 父会话信息
+  childSessionKey,        // 子会话信息
+  task,                   // 具体任务描述
+  label,                  // 可选的任务标签
+});
+
+// 步骤 3: 通过 Gateway 启动子智能体运行
+const response = await callGateway({
+  method: "agent",
+  params: {
+    message: task,                // 任务描述
+    sessionKey: childSessionKey,  // 子会话键
+    extraSystemPrompt: childSystemPrompt,
+    lane: AGENT_LANE_SUBAGENT,    // 使用子智能体专用通道
+    spawnedBy: parentSessionKey,  // 记录父会话，用于追溯
+    deliver: false,               // 不直接发送消息，等待完成
+  }
+});
+```
+
+**关键特性**：
+- 🔑 **唯一会话**：每个子智能体都有独立的 sessionKey 和会话历史
+- 📝 **上下文传递**：父会话信息会传递给子智能体，保持上下文连贯
+- 🚦 **专用通道**：子智能体在独立的 `AGENT_LANE_SUBAGENT` 通道中运行
+
+#### 4️⃣ 异步执行与结果通知
+
+子智能体在**后台异步运行**，不阻塞父智能体：
+
+```typescript
+// 注册子智能体运行
+registerSubagentRun({
+  parentSessionKey,
+  childSessionKey,
+  childRunId,
+});
+
+// 子智能体在后台运行，父智能体继续响应
+// ...
+
+// 子智能体完成后，通过 announcement 机制通知父智能体
+await announceToParent({
+  targetSessionKey: parentSessionKey,
+  message: {
+    type: "subagent_completed",
+    from: childSessionKey,
+    result: childResult,
+    status: "success"
+  },
+});
+```
+
+**异步流程**：
+```
+主智能体                    子智能体
+   │                          │
+   │ 1. 调用 sessions_spawn   │
+   ├─────────────────────────>│
+   │                          │
+   │ 2. 返回 "已创建..."      │
+   │<─────────────────────────│
+   │                          │
+   │ 3. 继续其他工作...       │  4. 执行任务（后台）
+   │                          │
+   │                          │
+   │ 6. 接收完成通知          │  5. 任务完成
+   │<─────────────────────────│
+   │                          │
+   │ 7. 处理子智能体结果       │
+```
+
+#### 5️⃣ 完整流程图
+
+```
+用户消息
+    │
+    ▼
+┌───────────────────┐
+│   主智能体         │
+│  (task-master)    │
+└─────────┬─────────┘
+          │
+          │ 1. LLM 分析任务，识别需要专门处理
+          │
+          ▼
+    ┌─────────────────┐
+    │ LLM 决策调用     │
+    │ sessions_spawn  │
+    │ {               │
+    │   task: "...",  │
+    │   agentId: "xxx"│
+    │ }               │
+    └────────┬────────┘
+             │
+             │ 2. 权限验证 (allowAgents 白名单)
+             │
+             ▼
+    ┌─────────────────┐
+    │ 创建子会话      │
+    │ • 生成 sessionKey│
+    │ • 构建系统提示   │
+    └────────┬────────┘
+             │
+             │ 3. 通过 Gateway 启动子智能体
+             │
+             ▼
+    ┌─────────────────┐
+    │  子智能体 A      │
+    │ (后台异步运行)   │
+    └────────┬────────┘
+             │
+             │ 4. 执行任务 (独立上下文)
+             │
+             ▼
+    ┌─────────────────┐
+    │ 任务完成        │
+    │ 生成结果        │
+    └────────┬────────┘
+             │
+             │ 5. Announcement 通知父智能体
+             │
+             ▼
+    ┌─────────────────┐
+    │ 主智能体接收     │
+    │ 处理结果并回复   │
+    │ 用户            │
+    └─────────────────┘
+```
+
+#### 6️⃣ 实际对话示例
+
+假设有一个配置好的主智能体 `task-master`：
+
+```json
+{
+  "agents": {
+    "list": [
+      {
+        "id": "task-master",
+        "name": "任务协调器",
+        "systemPrompt": "你是任务协调器，可以创建专门的子智能体来处理不同类型的任务。",
+        "subagents": {
+          "allowAgents": ["coder", "researcher", "analyst"],
+          "model": {
+            "primary": "anthropic/claude-haiku-4-5"
+          }
+        }
+      },
+      {
+        "id": "coder",
+        "name": "代码专家",
+        "systemPrompt": "你是代码专家，专门处理编程任务。",
+        "workspace": "~/workspace/coding",
+        "tools": {
+          "allow": ["read", "write", "edit", "bash"]
+        }
+      }
+    ]
+  }
+}
+```
+
+**对话流程**：
+
+```
+👤 用户: "帮我创建一个 React 计数器组件并写测试"
+
+🤖 主智能体 (task-master):
+  💭 思考: 这个任务需要代码开发和测试编写，我应该让专门的 coder 来处理
+
+  🔧 调用 sessions_spawn:
+  {
+    "task": "创建一个 React 计数器组件，包含增加和减少按钮，并编写单元测试",
+    "agentId": "coder",
+    "model": "anthropic/claude-sonnet-4-5"
+  }
+
+  ✅ 返回: "已创建子智能体 'coder' 的会话 (ID: sub-12345)，任务正在后台执行..."
+
+[子智能体 coder 在后台运行]
+  📂 读取项目结构
+  ✍️  创建 Counter.tsx
+  ✍️  创建 Counter.test.tsx
+  🧪  运行测试
+  ✅  任务完成
+
+  📢 通知主智能体: "子智能体 coder 已完成任务"
+
+🤖 主智能体:
+  💭 收到通知，处理结果
+  ✅ 回复用户: "已完成！我创建了一个 React 计数器组件并包含单元测试。
+
+    组件位置: ~/workspace/coding/src/Counter.tsx
+    测试文件: ~/workspace/coding/src/Counter.test.tsx
+
+    测试结果: ✅ 所有测试通过"
+```
+
 ### 配置子智能体权限
 
 ```typescript
@@ -661,6 +919,60 @@ setInterval(async () => {
     olderThanMs: idleMs,
   });
 }, 5 * 60 * 1000);  // 每 5 分钟检查一次
+```
+
+---
+
+## 子智能体关键特性总结
+
+基于上述机制，OpenClaw 的子智能体系统具有以下核心特性：
+
+### ✅ 自动创建
+- **LLM 自主决策**：主智能体根据任务需求自主决定何时创建子智能体
+- **动态生成**：无需预先配置，运行时按需创建
+- **即时响应**：创建后立即返回，不阻塞主智能体
+
+### 🔒 权限控制
+- **白名单机制**：通过 `subagents.allowAgents` 配置允许的子智能体
+- **层级验证**：子智能体本身不能再创建子智能体（防止无限递归）
+- **细粒度控制**：可以为每个子智能体指定不同的模型和参数
+
+### ⚡ 异步执行
+- **后台运行**：子智能体在独立通道中异步执行，不阻塞父智能体
+- **独立上下文**：每个子智能体有独立的会话历史和上下文窗口
+- **并发处理**：可以同时创建多个子智能体处理不同的子任务
+
+### 📢 结果通知
+- **自动回传**：子智能体完成后自动通过 announcement 机制通知父智能体
+- **结果汇总**：父智能体可以等待或立即处理子智能体的结果
+- **错误处理**：子智能体失败时，父智能体可以回退到本地处理
+
+### 🎯 实际应用场景
+
+#### 1. 任务分解与并行处理
+```
+复杂任务
+  ├─→ 子智能体 A: 数据收集
+  ├─→ 子智能体 B: 数据分析  
+  └─→ 子智能体 C: 可视化生成
+```
+
+#### 2. 专长协作
+```
+主智能体 (协调器)
+  ├─→ coding-agent: 代码开发
+  ├─→ research-agent: 文献调研
+  └─→ analyst-agent: 数据分析
+```
+
+#### 3. 层级管理
+```
+CEO Agent
+  ├─→ Manager Agent 1
+  │   ├─→ Worker Agent A
+  │   └─→ Worker Agent B
+  └─→ Manager Agent 2
+      └─→ Worker Agent C
 ```
 
 ---
